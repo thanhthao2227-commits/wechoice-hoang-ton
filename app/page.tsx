@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 type Tab = "vote" | "achievements" | "leaderboard" | "admin";
 type MemberStatus = "pending" | "approved" | "rejected";
@@ -9,24 +9,25 @@ type Member = {
   name: string;
   group: string;
   status: MemberStatus;
-  requestedAt: string;
+  vote_count: number;
+  created_at?: string;
 };
 type MailAccount = {
   id: string;
   email: string;
   password: string;
   status: "available" | "assigned" | "cooldown" | "reported";
-  assignedTo?: string;
-  cooldownUntil?: number; // timestamp ms
+  assigned_to?: string | null;
+  cooldown_until?: number | null;
 };
 type Report = {
   id: number;
   category: string;
   detail: string;
-  time: string;
+  created_at?: string;
   status: string;
   reporter?: string;
-  mailEmail?: string;
+  mail_email?: string | null;
 };
 
 const VOTE_URL = "https://weyoung.vn/hang-muc/weyoung-artist-26";
@@ -34,9 +35,33 @@ const ADMIN_PASS = "thanhthao2227";
 const GROUP_OPTIONS = ["Chưa chia nhóm", "Nhóm 1", "Nhóm 2", "Nhóm 3", "Nhóm 4"];
 const COOLDOWN_MS = 60 * 60 * 1000; // 1 giờ
 
+const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
+const SUPABASE_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
+
+async function sbFetch(path: string, options: RequestInit = {}) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+    ...options,
+    headers: {
+      apikey: SUPABASE_KEY,
+      Authorization: `Bearer ${SUPABASE_KEY}`,
+      "Content-Type": "application/json",
+      Prefer: "return=representation",
+      ...(options.headers || {}),
+    },
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(errText || `HTTP ${res.status}`);
+  }
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+
 export default function Home() {
   const [tab, setTab] = useState<Tab>("vote");
   const [now, setNow] = useState<number>(Date.now());
+  const [loading, setLoading] = useState(true);
 
   // Quản lý thành viên & đăng nhập
   const [members, setMembers] = useState<Member[]>([]);
@@ -54,9 +79,7 @@ export default function Home() {
   const [mailPool, setMailPool] = useState<MailAccount[]>([]);
   const [bulkInput, setBulkInput] = useState("");
 
-  // Dữ liệu bình chọn & báo cáo
-  const [voteCount, setVoteCount] = useState(0);
-  const [aim, setAim] = useState(0);
+  // Báo cáo & thông báo
   const [reportOpen, setReportOpen] = useState(false);
   const [reportMailEmail, setReportMailEmail] = useState("");
   const [category, setCategory] = useState("Sai mật khẩu / Không đăng nhập được");
@@ -64,81 +87,85 @@ export default function Home() {
   const [reports, setReports] = useState<Report[]>([]);
   const [notice, setNotice] = useState("");
 
-  const flash = (msg: string, ms = 2800) => {
+  const flash = useCallback((msg: string, ms = 2800) => {
     setNotice(msg);
     window.setTimeout(() => setNotice(""), ms);
-  };
-
-  useEffect(() => {
-    const savedVotes = localStorage.getItem("wc-demo-votes");
-    if (savedVotes) setVoteCount(Number(savedVotes));
-
-    const savedReports = localStorage.getItem("wc-demo-reports");
-    if (savedReports) setReports(JSON.parse(savedReports));
-
-    const savedMembers = localStorage.getItem("wc-demo-members");
-    if (savedMembers) {
-      const parsed: Member[] = JSON.parse(savedMembers);
-      setMembers(parsed);
-      const drafts: Record<string, string> = {};
-      parsed.forEach((m) => {
-        drafts[m.email] = m.group || "Chưa chia nhóm";
-      });
-      setGroupDrafts(drafts);
-    }
-
-    const savedMailPool = localStorage.getItem("wc-demo-mail-pool");
-    if (savedMailPool) {
-      setMailPool(JSON.parse(savedMailPool));
-    }
-
-    const savedEmail = localStorage.getItem("wc-demo-current-email");
-    if (savedEmail) setCurrentEmail(savedEmail);
-
-    const savedAdmin = localStorage.getItem("wc-demo-is-admin");
-    if (savedAdmin === "true") setIsAdmin(true);
   }, []);
 
-  // Cập nhật đồng hồ mỗi 15 giây & tự động hoàn trả mail đã hết 1h cooldown
+  const loadAll = useCallback(async (silent = false) => {
+    if (!SUPABASE_URL || !SUPABASE_KEY) {
+      setLoading(false);
+      return;
+    }
+    try {
+      const [mData, pData, rData] = await Promise.all([
+        sbFetch("members?select=*&order=vote_count.desc,created_at.desc"),
+        sbFetch("mail_pool?select=*&order=created_at.desc"),
+        sbFetch("reports?select=*&order=created_at.desc"),
+      ]);
+
+      const memberList: Member[] = mData || [];
+      setMembers(memberList);
+      setGroupDrafts((prev) => {
+        const next = { ...prev };
+        memberList.forEach((m) => {
+          if (next[m.email] === undefined) next[m.email] = m.group || "Chưa chia nhóm";
+        });
+        return next;
+      });
+
+      const currentTime = Date.now();
+      const poolList: MailAccount[] = pData || [];
+      // Tự động giải phóng mail hết 1h cooldown lên database
+      const expiredIds = poolList
+        .filter((a) => a.status === "cooldown" && a.cooldown_until && currentTime >= a.cooldown_until)
+        .map((a) => a.id);
+
+      if (expiredIds.length > 0) {
+        await Promise.all(
+          expiredIds.map((id) =>
+            sbFetch(`mail_pool?id=eq.${encodeURIComponent(id)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ status: "available", assigned_to: null, cooldown_until: null }),
+            })
+          )
+        );
+        setMailPool(
+          poolList.map((a) =>
+            expiredIds.includes(a.id)
+              ? { ...a, status: "available", assigned_to: null, cooldown_until: null }
+              : a
+          )
+        );
+      } else {
+        setMailPool(poolList);
+      }
+
+      setReports(rData || []);
+    } catch (err) {
+      if (!silent) flash("Không tải được dữ liệu từ Supabase.");
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [flash]);
+
+  useEffect(() => {
+    const savedEmail = localStorage.getItem("wc-current-email");
+    if (savedEmail) setCurrentEmail(savedEmail);
+    const savedAdmin = localStorage.getItem("wc-is-admin");
+    if (savedAdmin === "true") setIsAdmin(true);
+    loadAll();
+  }, [loadAll]);
+
+  // Đồng bộ tự động mỗi 15 giây & cập nhật đồng hồ đếm ngược
   useEffect(() => {
     const timer = window.setInterval(() => {
-      const currentTime = Date.now();
-      setNow(currentTime);
-      setMailPool((prev) => {
-        let changed = false;
-        const next = prev.map((acc) => {
-          if (acc.status === "cooldown" && acc.cooldownUntil && currentTime >= acc.cooldownUntil) {
-            changed = true;
-            return { ...acc, status: "available" as const, assignedTo: undefined, cooldownUntil: undefined };
-          }
-          return acc;
-        });
-        if (changed) {
-          localStorage.setItem("wc-demo-mail-pool", JSON.stringify(next));
-          return next;
-        }
-        return prev;
-      });
+      setNow(Date.now());
+      loadAll(true);
     }, 15000);
     return () => window.clearInterval(timer);
-  }, []);
-
-  function saveMembers(next: Member[]) {
-    setMembers(next);
-    localStorage.setItem("wc-demo-members", JSON.stringify(next));
-    setGroupDrafts((prev) => {
-      const updated = { ...prev };
-      next.forEach((m) => {
-        if (!updated[m.email]) updated[m.email] = m.group || "Chưa chia nhóm";
-      });
-      return updated;
-    });
-  }
-
-  function saveMailPool(next: MailAccount[]) {
-    setMailPool(next);
-    localStorage.setItem("wc-demo-mail-pool", JSON.stringify(next));
-  }
+  }, [loadAll]);
 
   const currentMember = useMemo(
     () => members.find((m) => m.email.toLowerCase() === currentEmail.toLowerCase()),
@@ -150,31 +177,45 @@ export default function Home() {
     [members]
   );
 
+  const approvedLeaderboard = useMemo(
+    () =>
+      members
+        .filter((m) => m.status === "approved")
+        .sort((a, b) => (b.vote_count || 0) - (a.vote_count || 0)),
+    [members]
+  );
+
+  const totalTeamVotes = useMemo(
+    () => members.reduce((sum, m) => sum + (m.vote_count || 0), 0),
+    [members]
+  );
+
+  const myVoteCount = currentMember?.vote_count || 0;
+  const remaining = useMemo(() => Math.max(0, 200 - myVoteCount), [myVoteCount]);
+
   const myAssignedAccount = useMemo(
     () =>
       mailPool.find(
         (acc) =>
           acc.status === "assigned" &&
-          acc.assignedTo?.toLowerCase() === (currentEmail || "admin").toLowerCase()
+          acc.assigned_to?.toLowerCase() === (currentEmail || "admin").toLowerCase()
       ),
     [mailPool, currentEmail]
   );
 
   const poolStats = useMemo(() => {
     const available = mailPool.filter(
-      (a) => a.status === "available" || (a.status === "cooldown" && a.cooldownUntil && now >= a.cooldownUntil)
+      (a) => a.status === "available" || (a.status === "cooldown" && a.cooldown_until && now >= a.cooldown_until)
     ).length;
     const assigned = mailPool.filter((a) => a.status === "assigned").length;
     const cooldown = mailPool.filter(
-      (a) => a.status === "cooldown" && a.cooldownUntil && now < a.cooldownUntil
+      (a) => a.status === "cooldown" && a.cooldown_until && now < a.cooldown_until
     ).length;
     const reported = mailPool.filter((a) => a.status === "reported").length;
     return { total: mailPool.length, available, assigned, cooldown, reported };
   }, [mailPool, now]);
 
-  const remaining = useMemo(() => Math.max(0, 200 - aim), [aim]);
-
-  function formatCooldown(until?: number) {
+  function formatCooldown(until?: number | null) {
     if (!until) return "";
     const diff = Math.max(0, until - now);
     const mins = Math.floor(diff / 60000);
@@ -182,65 +223,66 @@ export default function Home() {
     return `${mins}p ${secs}s`;
   }
 
-  function handleLoginSubmit(e: React.FormEvent) {
+  // ===== ĐĂNG NHẬP / ĐĂNG KÝ THÀNH VIÊN =====
+  async function handleLoginSubmit(e: React.FormEvent) {
     e.preventDefault();
     const email = loginEmail.trim().toLowerCase();
     const name = loginName.trim();
-    if (!name) {
-      flash("Vui lòng nhập tên bạn muốn hiển thị!");
-      return;
-    }
-    if (!email || !email.includes("@")) {
-      flash("Vui lòng nhập đúng định dạng email!");
+    if (!name || !email.includes("@")) {
+      flash("Vui lòng nhập tên và đúng định dạng email!");
       return;
     }
 
-    const existing = members.find((m) => m.email.toLowerCase() === email);
-    if (!existing) {
-      const next: Member[] = [
-        {
-          email,
-          name,
-          group: "Chưa chia nhóm",
-          status: "pending",
-          requestedAt: new Date().toLocaleString("vi-VN"),
-        },
-        ...members,
-      ];
-      saveMembers(next);
-      flash("Đã gửi yêu cầu tham gia! Vui lòng chờ Admin duyệt và chia nhóm.");
-    } else {
-      const next = members.map((m) =>
-        m.email.toLowerCase() === email ? { ...m, name } : m
-      );
-      saveMembers(next);
-      if (existing.status === "approved") {
-        flash(`Chào mừng ${name} quay lại!`);
-      } else if (existing.status === "pending") {
-        flash("Email này đang chờ Admin duyệt.");
+    try {
+      const existing = members.find((m) => m.email.toLowerCase() === email);
+      if (!existing) {
+        await sbFetch("members", {
+          method: "POST",
+          body: JSON.stringify({
+            email,
+            name,
+            group: "Chưa chia nhóm",
+            status: "pending",
+            vote_count: 0,
+          }),
+        });
+        flash("Đã gửi yêu cầu tham gia! Vui lòng chờ Admin duyệt và chia nhóm.");
       } else {
-        flash("Email này đã bị Admin từ chối.");
+        await sbFetch(`members?email=eq.${encodeURIComponent(email)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ name }),
+        });
+        flash(
+          existing.status === "approved"
+            ? `Chào mừng ${name} quay lại!`
+            : existing.status === "pending"
+            ? "Email này đang chờ Admin duyệt."
+            : "Email này đã bị Admin từ chối."
+        );
       }
+      setCurrentEmail(email);
+      localStorage.setItem("wc-current-email", email);
+      setLoginEmail("");
+      setLoginName("");
+      await loadAll(true);
+    } catch {
+      flash("Có lỗi khi đăng nhập. Hãy kiểm tra lại kết nối.");
     }
-
-    setCurrentEmail(email);
-    localStorage.setItem("wc-demo-current-email", email);
-    setLoginEmail("");
-    setLoginName("");
   }
 
   function handleLogout() {
     setCurrentEmail("");
-    localStorage.removeItem("wc-demo-current-email");
+    localStorage.removeItem("wc-current-email");
     setTab("vote");
     flash("Đã đăng xuất.");
   }
 
+  // ===== ADMIN =====
   function handleAdminLogin(e: React.FormEvent) {
     e.preventDefault();
     if (adminInput === ADMIN_PASS) {
       setIsAdmin(true);
-      localStorage.setItem("wc-demo-is-admin", "true");
+      localStorage.setItem("wc-is-admin", "true");
       setShowAdminLogin(false);
       setAdminInput("");
       setTab("admin");
@@ -252,54 +294,53 @@ export default function Home() {
 
   function handleAdminLogout() {
     setIsAdmin(false);
-    localStorage.removeItem("wc-demo-is-admin");
+    localStorage.removeItem("wc-is-admin");
     setTab("vote");
     flash("Đã thoát chế độ Admin.");
   }
 
-  function updateMemberStatus(email: string, status: MemberStatus) {
-    const next = members.map((m) => (m.email === email ? { ...m, status } : m));
-    saveMembers(next);
-    flash(
-      status === "approved"
-        ? `Đã duyệt ${email}`
-        : status === "rejected"
-        ? `Đã từ chối ${email}`
-        : `Đã chuyển ${email} về chờ duyệt`
-    );
+  async function updateMemberStatus(email: string, status: MemberStatus) {
+    await sbFetch(`members?email=eq.${encodeURIComponent(email)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    });
+    await loadAll(true);
+    flash(status === "approved" ? `Đã duyệt ${email}` : `Đã từ chối ${email}`);
   }
 
-  function saveMemberGroup(email: string) {
+  async function saveMemberGroup(email: string) {
     const nextGroup = (groupDrafts[email] || "Chưa chia nhóm").trim() || "Chưa chia nhóm";
-    const next = members.map((m) => (m.email === email ? { ...m, group: nextGroup } : m));
-    saveMembers(next);
+    await sbFetch(`members?email=eq.${encodeURIComponent(email)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ group: nextGroup }),
+    });
+    await loadAll(true);
     flash(`Đã gán ${email} vào "${nextGroup}"`);
   }
 
-  function deleteMember(email: string) {
-    const next = members.filter((m) => m.email !== email);
-    saveMembers(next);
-    if (currentEmail.toLowerCase() === email.toLowerCase()) {
-      handleLogout();
-    }
+  async function deleteMember(email: string) {
+    await sbFetch(`members?email=eq.${encodeURIComponent(email)}`, {
+      method: "DELETE",
+    });
+    if (currentEmail.toLowerCase() === email.toLowerCase()) handleLogout();
+    await loadAll(true);
     flash(`Đã xóa ${email}`);
   }
 
-  // ===== TẢI HÀNG LOẠT EMAIL & MẬT KHẨU =====
-  function handleBulkUpload(e: React.FormEvent) {
+  // ===== KHO MAIL =====
+  async function handleBulkUpload(e: React.FormEvent) {
     e.preventDefault();
     const lines = bulkInput
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
-
     if (lines.length === 0) {
       flash("Vui lòng dán ít nhất 1 dòng email|matkhau!");
       return;
     }
 
     const existingEmails = new Set(mailPool.map((m) => m.email.toLowerCase()));
-    const added: MailAccount[] = [];
+    const toInsert: MailAccount[] = [];
     let skipped = 0;
 
     for (const line of lines) {
@@ -315,7 +356,7 @@ export default function Home() {
         continue;
       }
       existingEmails.add(email);
-      added.push({
+      toInsert.push({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         email,
         password,
@@ -323,104 +364,96 @@ export default function Home() {
       });
     }
 
-    if (added.length === 0) {
+    if (toInsert.length === 0) {
       flash("Không thêm được mail nào (sai định dạng hoặc bị trùng).");
       return;
     }
 
-    saveMailPool([...added, ...mailPool]);
-    setBulkInput("");
-    flash(`Đã thêm ${added.length} tài khoản${skipped > 0 ? ` (bỏ qua ${skipped} dòng lỗi/trùng)` : ""}!`);
+    try {
+      await sbFetch("mail_pool", {
+        method: "POST",
+        body: JSON.stringify(toInsert),
+      });
+      setBulkInput("");
+      await loadAll(true);
+      flash(`Đã tải ${toInsert.length} tài khoản lên kho${skipped > 0 ? ` (bỏ qua ${skipped} dòng)` : ""}!`);
+    } catch {
+      flash("Lỗi khi tải danh sách lên Supabase.");
+    }
   }
 
-  function resetAccountToAvailable(id: string) {
-    const next = mailPool.map((a) =>
-      a.id === id
-        ? { ...a, status: "available" as const, assignedTo: undefined, cooldownUntil: undefined }
-        : a
-    );
-    saveMailPool(next);
+  async function resetAccountToAvailable(id: string) {
+    await sbFetch(`mail_pool?id=eq.${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "available", assigned_to: null, cooldown_until: null }),
+    });
+    await loadAll(true);
     flash("Đã đưa tài khoản về trạng thái rảnh.");
   }
 
-  function deleteAccount(id: string) {
-    saveMailPool(mailPool.filter((a) => a.id !== id));
+  async function deleteAccount(id: string) {
+    await sbFetch(`mail_pool?id=eq.${encodeURIComponent(id)}`, { method: "DELETE" });
+    await loadAll(true);
     flash("Đã xóa tài khoản khỏi kho.");
   }
 
-  function clearAllMailPool() {
-    saveMailPool([]);
+  async function clearAllMailPool() {
+    await sbFetch("mail_pool?id=neq.__none__", { method: "DELETE" });
+    await loadAll(true);
     flash("Đã xóa toàn bộ kho tài khoản.");
   }
 
-  // ===== PHÂN PHÁT MAIL & HÀNH ĐỘNG ĐÃ VOTE / SKIP / BÁO CÁO =====
-  function requestAccount() {
+  // ===== NHẬN MAIL / ĐÃ VOTE / SKIP / BÁO CÁO =====
+  async function requestAccount() {
     if (myAssignedAccount) {
-      flash("Bạn đang giữ 1 tài khoản, hãy xử lý (Đã vote / Skip / Báo cáo) trước!");
+      flash("Bạn đang giữ 1 tài khoản, hãy xử lý trước!");
       return;
     }
 
-    const currentTime = Date.now();
-    const refreshed = mailPool.map((a) =>
-      a.status === "cooldown" && a.cooldownUntil && currentTime >= a.cooldownUntil
-        ? { ...a, status: "available" as const, assignedTo: undefined, cooldownUntil: undefined }
-        : a
-    );
-
-    const freeIdx = refreshed.findIndex((a) => a.status === "available");
-    if (freeIdx === -1) {
-      flash("Kho mail hiện tạm hết tài khoản rảnh. Vui lòng chờ 1 giờ hoặc báo Admin!");
-      saveMailPool(refreshed);
+    await loadAll(true);
+    const free = mailPool.find((a) => a.status === "available");
+    if (!free) {
+      flash("Kho mail hiện tạm hết tài khoản rảnh. Chờ 1h hoặc báo Admin!");
       return;
     }
 
     const targetEmail = currentEmail || "admin";
-    refreshed[freeIdx] = {
-      ...refreshed[freeIdx],
-      status: "assigned",
-      assignedTo: targetEmail,
-    };
-    saveMailPool(refreshed);
-    flash(`Đã cấp tài khoản: ${refreshed[freeIdx].email}`);
+    await sbFetch(`mail_pool?id=eq.${encodeURIComponent(free.id)}&status=eq.available`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "assigned", assigned_to: targetEmail }),
+    });
+    await loadAll(true);
+    flash(`Đã cấp tài khoản: ${free.email}`);
   }
 
-  function handleVotedAccount() {
-    const nextAim = Math.min(200, aim + 1);
-    setAim(nextAim);
-    setVoteCount(voteCount + 1);
-    localStorage.setItem("wc-demo-votes", String(voteCount + 1));
-
+  async function handleVotedAccount() {
     if (myAssignedAccount) {
-      const nextPool = mailPool.map((a) =>
-        a.id === myAssignedAccount.id
-          ? {
-              ...a,
-              status: "cooldown" as const,
-              assignedTo: undefined,
-              cooldownUntil: Date.now() + COOLDOWN_MS,
-            }
-          : a
-      );
-      saveMailPool(nextPool);
-      flash("Đã tick Đã vote! Mail được giữ và tự back về kho sau 1 giờ.");
-    } else {
-      flash("Đã ghi nhận một lượt hoàn thành.");
+      await sbFetch(`mail_pool?id=eq.${encodeURIComponent(myAssignedAccount.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          status: "cooldown",
+          assigned_to: null,
+          cooldown_until: Date.now() + COOLDOWN_MS,
+        }),
+      });
     }
+    if (currentMember) {
+      await sbFetch(`members?email=eq.${encodeURIComponent(currentMember.email)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ vote_count: (currentMember.vote_count || 0) + 1 }),
+      });
+    }
+    await loadAll(true);
+    flash("Đã tick Đã vote! Đã cộng điểm và giữ mail nghỉ 1 giờ.");
   }
 
-  function handleSkipAccount() {
+  async function handleSkipAccount() {
     if (!myAssignedAccount) return;
-    const nextPool = mailPool.map((a) =>
-      a.id === myAssignedAccount.id
-        ? {
-            ...a,
-            status: "available" as const,
-            assignedTo: undefined,
-            cooldownUntil: undefined,
-          }
-        : a
-    );
-    saveMailPool(nextPool);
+    await sbFetch(`mail_pool?id=eq.${encodeURIComponent(myAssignedAccount.id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "available", assigned_to: null, cooldown_until: null }),
+    });
+    await loadAll(true);
     flash(`Đã skip ${myAssignedAccount.email}. Tài khoản đã quay về kho!`);
   }
 
@@ -429,7 +462,46 @@ export default function Home() {
     setReportMailEmail(myAssignedAccount.email);
     setCategory("Sai mật khẩu / Không đăng nhập được");
     setReportOpen(true);
-    flash("Vui lòng mô tả lỗi và bấm Gửi báo cáo để Admin xử lý.");
+  }
+
+  async function submitReport(e: React.FormEvent) {
+    e.preventDefault();
+    const mailToFlag = reportMailEmail.trim();
+    await sbFetch("reports", {
+      method: "POST",
+      body: JSON.stringify({
+        id: Date.now(),
+        category,
+        detail,
+        status: "Chờ admin xem",
+        reporter: currentMember
+          ? `${currentMember.name} (${currentMember.group || "Chưa chia nhóm"} · ${currentMember.email})`
+          : "Thành viên",
+        mail_email: mailToFlag || null,
+      }),
+    });
+
+    if (mailToFlag) {
+      await sbFetch(`mail_pool?email=eq.${encodeURIComponent(mailToFlag)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "reported", assigned_to: null, cooldown_until: null }),
+      });
+    }
+
+    setDetail("");
+    setReportMailEmail("");
+    setReportOpen(false);
+    await loadAll(true);
+    flash("Đã gửi báo cáo sự cố cho Admin xử lý!");
+  }
+
+  async function markReportDone(id: number) {
+    await sbFetch(`reports?id=eq.${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "Đã xử lý" }),
+    });
+    await loadAll(true);
+    flash("Đã đánh dấu xử lý báo cáo.");
   }
 
   function copyText(text: string, label: string) {
@@ -437,54 +509,18 @@ export default function Home() {
     flash(`Đã copy ${label}!`);
   }
 
-  function submitReport(e: React.FormEvent) {
-    e.preventDefault();
-    const mailToFlag = reportMailEmail.trim();
-    const nextReports = [
-      {
-        id: Date.now(),
-        category,
-        detail,
-        time: new Date().toLocaleString("vi-VN"),
-        status: "Chờ admin xem",
-        reporter: currentMember
-          ? `${currentMember.name} (${currentMember.group || "Chưa chia nhóm"} · ${currentMember.email})`
-          : "Thành viên",
-        mailEmail: mailToFlag || undefined,
-      },
-      ...reports,
-    ];
-    setReports(nextReports);
-    localStorage.setItem("wc-demo-reports", JSON.stringify(nextReports));
-
-    if (mailToFlag) {
-      const nextPool = mailPool.map((a) =>
-        a.email.toLowerCase() === mailToFlag.toLowerCase()
-          ? {
-              ...a,
-              status: "reported" as const,
-              assignedTo: undefined,
-              cooldownUntil: undefined,
-            }
-          : a
-      );
-      saveMailPool(nextPool);
-    }
-
-    setDetail("");
-    setReportMailEmail("");
-    setReportOpen(false);
-    flash("Đã gửi báo cáo sự cố cho Admin xử lý!");
-  }
-
-  function markReportDone(id: number) {
-    const next = reports.map((r) => (r.id === id ? { ...r, status: "Đã xử lý" } : r));
-    setReports(next);
-    localStorage.setItem("wc-demo-reports", JSON.stringify(next));
-    flash("Đã đánh dấu xử lý báo cáo.");
-  }
-
   const canAccessMain = isAdmin || currentMember?.status === "approved";
+
+  if (loading) {
+    return (
+      <main className="shell">
+        <section className="card panel" style={{ marginTop: "40px", textAlign: "center" }}>
+          <div className="eyebrow">WECHOICE · HOÀNG TÔN</div>
+          <p className="muted">Đang kết nối dữ liệu...</p>
+        </section>
+      </main>
+    );
+  }
 
   if (!canAccessMain) {
     return (
@@ -529,12 +565,12 @@ export default function Home() {
             <>
               <h1>⏳ Đang chờ Admin duyệt</h1>
               <p className="muted">
-                Tài khoản <b>{currentMember.name}</b> ({currentMember.email}) đã gửi yêu cầu lúc {currentMember.requestedAt}.
+                Tài khoản <b>{currentMember.name}</b> ({currentMember.email}) đã gửi yêu cầu. Vui lòng chờ Admin duyệt và chia nhóm.
               </p>
-              <p className="muted" style={{ marginTop: "8px" }}>
-                Nhóm hiện tại: <b>{currentMember.group || "Chưa chia nhóm"}</b>. Vui lòng chờ Admin duyệt và phân nhóm.
-              </p>
-              <button className="btn btn-outline full" style={{ marginTop: "16px" }} onClick={handleLogout}>
+              <button className="btn btn-primary full" style={{ marginTop: "14px" }} onClick={() => loadAll()}>
+                🔄 Kiểm tra lại
+              </button>
+              <button className="btn btn-outline full" style={{ marginTop: "8px" }} onClick={handleLogout}>
                 Đăng xuất / Đổi email khác
               </button>
             </>
@@ -575,7 +611,7 @@ export default function Home() {
         </section>
 
         {notice && <div className="toast" role="status">{notice}</div>}
-        <footer>WECHOICE · HOÀNG TÔN <span>Cổng xác thực thành viên</span></footer>
+        <footer>WECHOICE · HOÀNG TÔN <span>Hệ thống bình chọn chính thức</span></footer>
       </main>
     );
   }
@@ -589,7 +625,7 @@ export default function Home() {
           </div>
           <div className="muted">
             {isAdmin
-              ? "Quản trị viên chiến dịch"
+              ? `Quản trị viên · Toàn đội: ${totalTeamVotes} lượt`
               : `${currentMember?.group || "Chưa chia nhóm"} · ${currentMember?.email}`}
           </div>
         </div>
@@ -621,14 +657,13 @@ export default function Home() {
       {tab === "vote" && (
         <>
           <section className="stats">
-            <div className="stat card"><strong>{voteCount}</strong><span>lượt hoàn thành hôm nay</span></div>
-            <div className="stat card highlight"><strong>{aim}/200</strong><span>mục tiêu hôm nay</span></div>
+            <div className="stat card"><strong>{isAdmin ? totalTeamVotes : myVoteCount}</strong><span>{isAdmin ? "tổng lượt toàn đội" : "lượt của bạn"}</span></div>
+            <div className="stat card highlight"><strong>{myVoteCount}/200</strong><span>mục tiêu cá nhân</span></div>
             <div className="stat card"><strong>{poolStats.available}</strong><span>mail đang rảnh trong kho</span></div>
           </section>
 
           <section className="card action">
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "14px", alignItems: "start" }}>
-              {/* CỘT TRÁI: NHẬN MAIL */}
               <div>
                 <h2>Nhận tài khoản vote</h2>
                 {myAssignedAccount ? (
@@ -654,7 +689,6 @@ export default function Home() {
                 )}
               </div>
 
-              {/* CỘT PHẢI: ĐÃ VOTE / SKIP / BÁO CÁO */}
               <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
                 <h2>Thao tác tài khoản</h2>
                 <button
@@ -683,7 +717,7 @@ export default function Home() {
                 </button>
                 <p className="fine">
                   {myAssignedAccount
-                    ? "Đã vote sẽ giữ mail nghỉ 1h; Skip trả ngay về kho; Báo cáo gửi Admin kiểm tra."
+                    ? "Đã vote sẽ giữ mail nghỉ 1h; Skip trả ngay về kho; Báo cáo gửi Admin."
                     : "Hãy bấm Nhận mail ở cột bên cạnh để bật 3 nút thao tác."}
                 </p>
               </div>
@@ -697,9 +731,8 @@ export default function Home() {
 
           <section className="action card">
             <h2>Chiến dịch bình chọn Hoàng Tôn</h2>
-            <p className="muted">Mở trang bình chọn chính thức để xem thể lệ và tự thực hiện bình chọn theo quy định của chương trình.</p>
+            <p className="muted">Còn {remaining} lượt nữa để đạt mốc cá nhân 200 lượt.</p>
             <a className="btn btn-primary full" href={VOTE_URL} target="_blank" rel="noreferrer">Mở trang bình chọn</a>
-            <button className="btn btn-soft full" onClick={handleVotedAccount}>Ghi nhận lượt hoàn thành</button>
           </section>
 
           <section className="report card">
@@ -732,11 +765,11 @@ export default function Home() {
       {tab === "achievements" && (
         <section className="card panel">
           <div className="eyebrow">THÀNH TÍCH CỦA BẠN</div>
-          <h1>{voteCount} lượt hoàn thành</h1>
-          <p className="muted">Tiến độ được lưu trên trình duyệt của thiết bị này trong bản demo.</p>
-          <div className="progress"><span style={{ width: `${Math.min(100, voteCount / 2)}%` }} /></div>
+          <h1>{myVoteCount} lượt hoàn thành</h1>
+          <p className="muted">Tổng toàn chiến dịch hiện tại: <b>{totalTeamVotes}</b> lượt.</p>
+          <div className="progress"><span style={{ width: `${Math.min(100, myVoteCount / 2)}%` }} /></div>
           <div className="achievement-row"><span>🌱</span><div><b>Khởi động chiến dịch</b><small>Ghi nhận lượt hoàn thành đầu tiên.</small></div></div>
-          <div className="achievement-row"><span>⭐</span><div><b>Đồng hành cùng Hoàng Tôn</b><small>Tiếp tục tham gia chiến dịch một cách minh bạch.</small></div></div>
+          <div className="achievement-row"><span>⭐</span><div><b>Đồng hành cùng Hoàng Tôn</b><small>Tiếp tục tham gia chiến dịch cùng toàn đội.</small></div></div>
         </section>
       )}
 
@@ -744,8 +777,27 @@ export default function Home() {
         <section className="card panel">
           <div className="eyebrow">BẢNG VÀNG</div>
           <h1>Ghi nhận đóng góp</h1>
-          <p className="muted">Bảng xếp hạng sẽ hiển thị khi website được kết nối cơ sở dữ liệu và có dữ liệu thành viên.</p>
-          <div className="empty">🏆<b>Chưa có dữ liệu xếp hạng</b><span>Admin có thể bật bảng vàng sau khi triển khai hệ thống.</span></div>
+          {approvedLeaderboard.length === 0 ? (
+            <div className="empty">🏆<b>Chưa có dữ liệu xếp hạng</b><span>Các thành viên được duyệt sẽ xuất hiện tại đây.</span></div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "12px" }}>
+              {approvedLeaderboard.map((m, idx) => (
+                <div
+                  key={m.email}
+                  className="card"
+                  style={{ padding: "12px", display: "flex", justifyContent: "space-between", alignItems: "center" }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 700 }}>
+                      {idx === 0 ? "🥇" : idx === 1 ? "🥈" : idx === 2 ? "🥉" : `#${idx + 1}`} {m.name}
+                    </div>
+                    <div className="muted" style={{ fontSize: "12px" }}>{m.group || "Chưa chia nhóm"}</div>
+                  </div>
+                  <strong style={{ fontSize: "18px" }}>{m.vote_count || 0}</strong>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -753,14 +805,13 @@ export default function Home() {
         <section className="card panel">
           <div className="eyebrow">QUẢN TRỊ HỆ THỐNG</div>
 
-          {/* KHO MAIL */}
           <h1>Kho tài khoản ({poolStats.total})</h1>
           <p className="muted">
             Rảnh: <b>{poolStats.available}</b> · Đang cấp: <b>{poolStats.assigned}</b> · Chờ hồi 1h: <b>{poolStats.cooldown}</b> · Báo lỗi: <b>{poolStats.reported}</b>
           </p>
           <form onSubmit={handleBulkUpload} style={{ marginTop: "10px", display: "flex", flexDirection: "column", gap: "8px" }}>
             <label style={{ fontSize: "13px" }}>
-              Dán danh sách mỗi dòng 1 tài khoản (định dạng: <code>email|matkhau</code> hoặc <code>email:matkhau</code>)
+              Dán danh sách mỗi dòng 1 tài khoản (<code>email|matkhau</code> hoặc <code>email:matkhau</code>)
             </label>
             <textarea
               value={bulkInput}
@@ -782,7 +833,7 @@ export default function Home() {
           {mailPool.length > 0 && (
             <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "14px", maxHeight: "260px", overflowY: "auto" }}>
               {mailPool.map((acc) => {
-                const isCooling = acc.status === "cooldown" && acc.cooldownUntil && now < acc.cooldownUntil;
+                const isCooling = acc.status === "cooldown" && acc.cooldown_until && now < acc.cooldown_until;
                 return (
                   <div
                     key={acc.id}
@@ -794,8 +845,8 @@ export default function Home() {
                       <div className="muted" style={{ fontSize: "12px" }}>
                         Pass: <code>{acc.password}</code> ·{" "}
                         {acc.status === "available" && <b>✅ Rảnh</b>}
-                        {acc.status === "assigned" && <b>📌 Đang cấp cho {acc.assignedTo}</b>}
-                        {isCooling && <b>⏳ Back về kho sau {formatCooldown(acc.cooldownUntil)}</b>}
+                        {acc.status === "assigned" && <b>📌 Đang cấp cho {acc.assigned_to}</b>}
+                        {isCooling && <b>⏳ Back về kho sau {formatCooldown(acc.cooldown_until)}</b>}
                         {acc.status === "reported" && <b>⚠️ Đang bị báo lỗi</b>}
                       </div>
                     </div>
@@ -815,7 +866,6 @@ export default function Home() {
             </div>
           )}
 
-          {/* DUYỆT THÀNH VIÊN */}
           <h2 style={{ marginTop: "28px" }}>Duyệt thành viên &amp; chia nhóm</h2>
           {members.length === 0 ? (
             <p className="muted">Chưa có thành viên nào gửi yêu cầu đăng ký.</p>
@@ -832,15 +882,14 @@ export default function Home() {
                       <div style={{ fontWeight: 700 }}>{m.name}</div>
                       <div className="muted" style={{ fontSize: "13px" }}>{m.email}</div>
                       <div className="muted" style={{ fontSize: "12px" }}>
-                        Nhóm: <b>{m.group || "Chưa chia nhóm"}</b> · Trạng thái:{" "}
+                        Nhóm: <b>{m.group || "Chưa chia nhóm"}</b> · Vote: <b>{m.vote_count || 0}</b> ·{" "}
                         <b>
                           {m.status === "approved"
                             ? "✅ Đã duyệt"
                             : m.status === "pending"
                             ? "⏳ Chờ duyệt"
                             : "❌ Từ chối"}
-                        </b>{" "}
-                        · {m.requestedAt}
+                        </b>
                       </div>
                     </div>
                     <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
@@ -890,7 +939,6 @@ export default function Home() {
             </div>
           )}
 
-          {/* BÁO CÁO SỰ CỐ */}
           <h2 style={{ marginTop: "24px" }}>Báo cáo sự cố ({reports.length})</h2>
           {reports.length === 0 ? (
             <p className="muted">Chưa có báo cáo sự cố nào.</p>
@@ -899,14 +947,14 @@ export default function Home() {
               {reports.map((r) => (
                 <div key={r.id} className="card" style={{ padding: "12px" }}>
                   <div style={{ fontWeight: 700 }}>{r.category}</div>
-                  {r.mailEmail && (
+                  {r.mail_email && (
                     <div style={{ fontSize: "13px", marginTop: "2px" }}>
-                      Mail lỗi: <code>{r.mailEmail}</code>
+                      Mail lỗi: <code>{r.mail_email}</code>
                     </div>
                   )}
                   <div className="muted" style={{ fontSize: "13px", margin: "4px 0" }}>{r.detail || "(Không có mô tả)"}</div>
                   <div className="muted" style={{ fontSize: "12px" }}>
-                    {r.reporter} · {r.time} · <b>{r.status}</b>
+                    {r.reporter} · <b>{r.status}</b>
                   </div>
                   {r.status !== "Đã xử lý" && (
                     <button className="btn btn-outline" style={{ marginTop: "8px" }} onClick={() => markReportDone(r.id)}>
@@ -922,7 +970,7 @@ export default function Home() {
 
       {notice && <div className="toast" role="status">{notice}</div>}
       <footer>
-        WECHOICE · HOÀNG TÔN <span>Phiên bản giao diện thử nghiệm</span>
+        WECHOICE · HOÀNG TÔN <span>Hệ thống bình chọn chính thức</span>
       </footer>
     </main>
   );
