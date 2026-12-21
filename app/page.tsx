@@ -66,13 +66,6 @@ function formatDateTimeHMS(iso: string) {
   return `${date} · ${time}`;
 }
 
-function rankBadge(index: number) {
-  if (index === 0) return "🥇";
-  if (index === 1) return "🥈";
-  if (index === 2) return "🥉";
-  return `#${index + 1}`;
-}
-
 async function sbFetch(path: string, options: RequestInit = {}) {
   if (!SUPABASE_URL || !SUPABASE_KEY) {
     throw new Error("Thiếu cấu hình Supabase");
@@ -136,7 +129,7 @@ export default function Home() {
       sbFetch("members?select=*"),
       sbFetch("mail_pool?select=*"),
       sbFetch("reports?select=*"),
-      sbFetch("vote_logs?select=*"),
+      sbFetch("vote_logs?select=*&order=voted_at.desc"),
     ]);
 
     if (mRes.status === "fulfilled") {
@@ -186,11 +179,11 @@ export default function Home() {
       setVoteLogs(logs);
     }
 
-    const failed = [mRes, pRes, rRes].find((r) => r.status === "rejected") as
+    const failed = [mRes, pRes, rRes, lRes].find((r) => r.status === "rejected") as
       | PromiseRejectedResult
       | undefined;
     if (failed && !silent) {
-      flash("Không tải được dữ liệu", 3500);
+      flash("Lỗi tải dữ liệu", 3500);
     }
     setLoading(false);
   }, [flash]);
@@ -277,7 +270,10 @@ export default function Home() {
   }, [voteLogs]);
 
   const myHistory = useMemo(
-    () => (isAdmin ? voteLogs : voteLogs.filter((l) => l.member_email.toLowerCase() === actorKey)),
+    () =>
+      isAdmin
+        ? voteLogs
+        : voteLogs.filter((l) => (l.member_email || "").toLowerCase() === actorKey),
     [voteLogs, isAdmin, actorKey]
   );
 
@@ -572,7 +568,7 @@ export default function Home() {
   if (!canAccessMain) {
     return (
       <main className="wc-shell">
-        <section className="wc-card wc-auth">
+        <section className="wc-card">
           <div className="wc-brand">WECHOICE · HOÀNG TÔN</div>
           {!currentMember ? (
             <form onSubmit={handleLoginSubmit} className="wc-stack">
@@ -615,7 +611,7 @@ export default function Home() {
             Admin
           </button>
           {showAdminLogin && (
-            <form onSubmit={handleAdminLogin} className="wc-card wc-stack wc-auth" style={{ marginTop: 10 }}>
+            <form onSubmit={handleAdminLogin} className="wc-card wc-stack" style={{ marginTop: 10 }}>
               <input
                 className="wc-input"
                 type="password"
@@ -638,7 +634,6 @@ export default function Home() {
     <main className="wc-shell">
       <header className="wc-card wc-top">
         <div>
-          <div className="wc-brand" style={{ marginBottom: 3 }}>WECHOICE · HOÀNG TÔN</div>
           <div className="wc-title">{isAdmin ? "Admin" : currentMember?.name}</div>
           <div className="wc-sub">
             {isAdmin ? `${totalTeamVotes} vote` : `${currentMember?.group || "Chưa chia nhóm"} · ${currentMember?.vote_count || 0} vote`}
@@ -669,11 +664,11 @@ export default function Home() {
       {tab === "vote" && (
         <section className="wc-stack">
           <div className="wc-kpis wc-kpis-2">
-            <div className="wc-card wc-kpi accent-teal">
+            <div className="wc-card wc-kpi">
               <strong>{totalTeamVotes}</strong>
               <span>Tổng vote</span>
             </div>
-            <div className="wc-card wc-kpi accent-amber">
+            <div className="wc-card wc-kpi">
               <strong>{myAssignedMails.length}</strong>
               <span>Mail đang giữ</span>
             </div>
@@ -686,7 +681,7 @@ export default function Home() {
                 <button className="wc-btn wc-ghost" onClick={() => requestMailBatch(1)}>Nhận 1 mail</button>
                 <button className="wc-btn wc-ghost" onClick={() => requestMailBatch(10)}>Nhận 10 mail</button>
                 <button
-                  className="wc-btn wc-amber"
+                  className="wc-btn wc-primary"
                   disabled={myAssignedMails.length < 10}
                   onClick={handleConfirm10Mails}
                 >
@@ -765,14 +760,12 @@ export default function Home() {
 
           {achTab === "overview" && (
             <div className="wc-stack">
-              <div className="wc-hero-box">
-                <div className="wc-hero-num">{totalTeamVotes}</div>
-                <div className="wc-sub">Tổng tất cả vote mọi ngày</div>
-              </div>
+              <div className="wc-hero-num">{totalTeamVotes}</div>
+              <div className="wc-sub">Tổng tất cả vote mọi ngày</div>
               <div className="wc-stack">
                 {allRankings.map((m, i) => (
-                  <div key={m.email} className={`wc-list-row ${i < 3 ? "top-row" : ""}`}>
-                    <span><b className="wc-rank">{rankBadge(i)}</b> {m.name}</span>
+                  <div key={m.email} className="wc-list-row">
+                    <span>#{i + 1} · {m.name}</span>
                     <strong>{m.vote_count || 0}</strong>
                   </div>
                 ))}
@@ -782,27 +775,27 @@ export default function Home() {
 
           {achTab === "rankings" && (
             <div className="wc-two-col">
-              <div className="wc-panel-sub wc-stack">
-                <h3 className="wc-h3">Toàn bộ</h3>
+              <div className="wc-card wc-stack">
+                <h2 className="wc-h2">Toàn bộ</h2>
                 {allRankings.length === 0 ? (
                   <div className="wc-empty">Chưa có dữ liệu</div>
                 ) : (
                   allRankings.map((m, i) => (
-                    <div key={m.email} className={`wc-list-row ${i < 3 ? "top-row" : ""}`}>
-                      <span><b className="wc-rank">{rankBadge(i)}</b> {m.name}</span>
+                    <div key={m.email} className="wc-list-row">
+                      <span>#{i + 1} · {m.name}</span>
                       <strong>{m.vote_count || 0}</strong>
                     </div>
                   ))
                 )}
               </div>
-              <div className="wc-panel-sub wc-stack">
-                <h3 className="wc-h3">Trong team</h3>
+              <div className="wc-card wc-stack">
+                <h2 className="wc-h2">Trong team</h2>
                 {teamRankings.length === 0 ? (
                   <div className="wc-empty">Chưa có thành viên</div>
                 ) : (
                   teamRankings.map((m, i) => (
-                    <div key={m.email} className={`wc-list-row ${i < 3 ? "top-row" : ""}`}>
-                      <span><b className="wc-rank">{rankBadge(i)}</b> {m.name}</span>
+                    <div key={m.email} className="wc-list-row">
+                      <span>#{i + 1} · {m.name}</span>
                       <strong>{m.vote_count || 0}</strong>
                     </div>
                   ))
@@ -819,7 +812,7 @@ export default function Home() {
                 votesByDay.map(([day, count]) => (
                   <div key={day} className="wc-list-row">
                     <span>{day}</span>
-                    <strong className="wc-teal">{count}</strong>
+                    <strong>{count}</strong>
                   </div>
                 ))
               )}
@@ -852,10 +845,10 @@ export default function Home() {
           {goldenBoardMembers.length === 0 ? (
             <div className="wc-empty">Chưa có thành viên đã vote</div>
           ) : (
-            <div className="wc-gold-grid">
+            <div className="wc-stack">
               {goldenBoardMembers.map((m) => (
-                <div key={m.email} className="wc-gold-chip">
-                  <span className="wc-gold-name">{m.name}</span>
+                <div key={m.email} className="wc-list-row">
+                  <span>{m.name}</span>
                   <span className="wc-sub">{m.group || "Chưa chia nhóm"}</span>
                 </div>
               ))}
@@ -971,47 +964,22 @@ export default function Home() {
 }
 
 const styles = `
-  :root {
-    --bg: #090c12;
-    --surface: #111622;
-    --surface-2: #0c1019;
-    --border: #232b3d;
-    --text: #eef2f8;
-    --muted: #8f9bb3;
-    --teal: #2dd4bf;
-    --teal-ink: #042f2e;
-    --amber: #f59e0b;
-    --amber-ink: #2b1900;
-    --indigo: #818cf8;
-    --danger-bg: #271319;
-    --danger-border: #632735;
-    --danger-ink: #fda4af;
-  }
   body {
     margin: 0;
-    background: radial-gradient(circle at 15% 0%, #152136 0%, var(--bg) 52%);
-    color: var(--text);
+    background: #0b0d12;
+    color: #f3f5f8;
     font-family: system-ui, -apple-system, sans-serif;
-    min-height: 100vh;
   }
   .wc-shell {
     max-width: 960px;
     margin: 0 auto;
-    padding: 18px 14px 56px;
+    padding: 18px 14px 48px;
   }
-  .wc-auth { max-width: 420px; margin: 28px auto 0; }
   .wc-card {
-    background: color-mix(in srgb, var(--surface) 92%, transparent);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 15px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
-  }
-  .wc-panel-sub {
-    background: var(--surface-2);
-    border: 1px solid #1d2434;
+    background: #141822;
+    border: 1px solid #262d3d;
     border-radius: 14px;
-    padding: 12px;
+    padding: 14px;
   }
   .wc-stack { display: flex; flex-direction: column; gap: 10px; }
   .wc-row-between {
@@ -1022,133 +990,102 @@ const styles = `
     flex-wrap: wrap;
   }
   .wc-actions-inline { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-  .wc-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
-  .wc-brand { font-size: 11px; letter-spacing: 0.12em; color: var(--teal); font-weight: 700; margin-bottom: 8px; }
-  .wc-title { font-size: 19px; font-weight: 700; }
+  .wc-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  .wc-brand { font-size: 12px; letter-spacing: 0.08em; color: #9aa4b8; font-weight: 700; margin-bottom: 8px; }
+  .wc-title { font-size: 18px; font-weight: 700; }
   .wc-h1 { margin: 0; font-size: 22px; }
   .wc-h2 { margin: 0; font-size: 16px; }
-  .wc-h3 { margin: 0; font-size: 14px; color: #cbd5e1; }
-  .wc-sub { font-size: 12px; color: var(--muted); }
-  .wc-teal { color: var(--teal); }
+  .wc-sub { font-size: 12px; color: #9aa4b8; }
   .wc-mono { font-size: 12px; color: #cbd5e1; font-variant-numeric: tabular-nums; }
   .wc-center { text-align: center; }
-  .wc-empty { text-align: center; padding: 20px; color: var(--muted); font-size: 13px; }
+  .wc-empty { text-align: center; padding: 20px; color: #7e889c; font-size: 13px; }
   .wc-nav {
     display: flex;
-    gap: 7px;
+    gap: 6px;
     overflow-x: auto;
     margin-bottom: 12px;
     padding-bottom: 2px;
   }
   .wc-tab, .wc-subtab {
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--muted);
-    border-radius: 11px;
-    padding: 8px 14px;
+    border: 1px solid #262d3d;
+    background: #141822;
+    color: #b7c0d1;
+    border-radius: 10px;
+    padding: 8px 12px;
     font-size: 13px;
     cursor: pointer;
     white-space: nowrap;
   }
-  .wc-tab.active {
-    background: linear-gradient(135deg, var(--teal), #38bdf8);
-    color: var(--teal-ink);
-    border-color: transparent;
-    font-weight: 700;
-  }
-  .wc-subtabs { display: flex; gap: 6px; flex-wrap: wrap; }
-  .wc-subtab.active {
-    background: #1e293b;
-    color: var(--text);
-    border-color: #475569;
+  .wc-tab.active, .wc-subtab.active {
+    background: #e2e8f0;
+    color: #0b0d12;
+    border-color: #e2e8f0;
     font-weight: 600;
   }
-  .wc-kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; }
+  .wc-subtabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .wc-kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
   .wc-kpis-2 { grid-template-columns: repeat(2, 1fr); }
-  .wc-kpi { text-align: center; position: relative; overflow: hidden; }
-  .wc-kpi strong { display: block; font-size: 24px; }
-  .wc-kpi span { font-size: 12px; color: var(--muted); }
-  .accent-teal { border-top: 3px solid var(--teal); }
-  .accent-amber { border-top: 3px solid var(--amber); }
-  .wc-hero-box {
-    background: linear-gradient(135deg, rgba(45, 212, 191, 0.14), rgba(56, 189, 248, 0.08));
-    border: 1px solid rgba(45, 212, 191, 0.35);
-    border-radius: 14px;
-    padding: 18px;
-    text-align: center;
-  }
-  .wc-hero-num { font-size: 40px; font-weight: 800; line-height: 1.05; color: var(--teal); }
+  .wc-kpi { text-align: center; }
+  .wc-kpi strong { display: block; font-size: 22px; }
+  .wc-kpi span { font-size: 12px; color: #9aa4b8; }
+  .wc-hero-num { font-size: 36px; font-weight: 800; line-height: 1.1; }
   .wc-mail-row, .wc-list-row {
     display: flex;
     justify-content: space-between;
     align-items: center;
     gap: 10px;
     padding: 10px 12px;
-    border-radius: 11px;
-    background: var(--surface-2);
-    border: 1px solid #1c2434;
+    border-radius: 10px;
+    background: #0f131b;
+    border: 1px solid #1f2635;
     flex-wrap: wrap;
   }
-  .top-row { border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.06); }
-  .wc-rank { margin-right: 4px; color: var(--amber); }
   .wc-mail-addr { font-size: 13px; font-weight: 600; word-break: break-all; }
-  .wc-mail-pass { font-size: 12px; color: var(--muted); }
+  .wc-mail-pass { font-size: 12px; color: #9aa4b8; }
   .wc-member-card {
     display: flex;
     flex-direction: column;
     gap: 8px;
-    padding: 11px 12px;
-    border-radius: 11px;
-    background: var(--surface-2);
-    border: 1px solid #1c2434;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: #0f131b;
+    border: 1px solid #1f2635;
   }
   .wc-two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-  @media (max-width: 720px) { .wc-two-col { grid-template-columns: 1fr; } }
-  .wc-gold-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
-  .wc-gold-chip {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: 11px 12px;
-    border-radius: 12px;
-    background: linear-gradient(145deg, rgba(245, 158, 11, 0.14), rgba(17, 22, 34, 0.9));
-    border: 1px solid rgba(245, 158, 11, 0.32);
-  }
-  .wc-gold-name { font-size: 14px; font-weight: 700; color: #fde68a; }
+  @media (max-width: 700px) { .wc-two-col { grid-template-columns: 1fr; } }
   .wc-input {
     width: 100%;
     box-sizing: border-box;
     padding: 9px 11px;
     border-radius: 10px;
-    border: 1px solid #2b354b;
-    background: #090d14;
-    color: var(--text);
+    border: 1px solid #2b3447;
+    background: #0c0f16;
+    color: #f3f5f8;
     font-size: 13px;
   }
   .wc-btn {
     border: 1px solid transparent;
-    border-radius: 10px;
-    padding: 7px 12px;
+    border-radius: 9px;
+    padding: 7px 11px;
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
   }
   .wc-btn:disabled { opacity: 0.4; cursor: not-allowed; }
-  .wc-primary { background: var(--teal); color: var(--teal-ink); }
-  .wc-amber { background: var(--amber); color: var(--amber-ink); }
-  .wc-ghost { background: #192132; color: var(--text); border-color: #2c3852; }
-  .wc-danger { background: var(--danger-bg); color: var(--danger-ink); border-color: var(--danger-border); }
+  .wc-primary { background: #22c55e; color: #052e16; }
+  .wc-ghost { background: #1c2230; color: #e2e8f0; border-color: #2e374b; }
+  .wc-danger { background: #2a1418; color: #fca5a5; border-color: #5c242d; }
   .wc-toast {
     position: fixed;
     bottom: 18px;
     left: 50%;
     transform: translateX(-50%);
-    background: var(--text);
-    color: var(--bg);
+    background: #f3f5f8;
+    color: #0b0d12;
     padding: 8px 16px;
     border-radius: 999px;
     font-size: 13px;
-    font-weight: 700;
+    font-weight: 600;
     z-index: 50;
   }
 `;
