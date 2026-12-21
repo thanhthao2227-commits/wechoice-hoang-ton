@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type Tab = "vote" | "achievements" | "leaderboard" | "admin";
 type AchTab = "overview" | "rankings" | "by_day" | "history";
@@ -68,12 +68,13 @@ function formatDateTimeHMS(iso: string) {
   return `${date} · ${time}`;
 }
 
-function formatDuration(until?: number | null, now = Date.now()) {
-  if (!until) return "";
+function formatCountdownMMSS(until?: number | null, now = Date.now()) {
+  if (!until) return "70:00";
   const diff = Math.max(0, until - now);
-  const mins = Math.floor(diff / 60000);
-  const secs = Math.floor((diff % 60000) / 1000);
-  return `${mins}p ${String(secs).padStart(2, "0")}s`;
+  const totalSecs = Math.floor(diff / 1000);
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
 async function sbFetch(path: string, options: RequestInit = {}) {
@@ -125,52 +126,20 @@ export default function Home() {
   const [reports, setReports] = useState<Report[]>([]);
   const [notice, setNotice] = useState("");
 
+  const releasingRef = useRef(false);
+
   const flash = useCallback((msg: string, ms = 2600) => {
     setNotice(msg);
     window.setTimeout(() => setNotice(""), ms);
   }, []);
 
-  const loadAll = useCallback(async (silent = false) => {
-    if (!SUPABASE_URL || !SUPABASE_KEY) {
-      setLoading(false);
-      return;
-    }
-    const [mRes, pRes, rRes, lRes] = await Promise.allSettled([
-      sbFetch("members?select=*"),
-      sbFetch("mail_pool?select=*"),
-      sbFetch("reports?select=*"),
-      sbFetch("vote_logs?select=*&order=voted_at.desc"),
-    ]);
-
-    if (mRes.status === "fulfilled") {
-      const list: Member[] = mRes.value || [];
-      setMembers(list);
-      setGroupDrafts((prev) => {
-        const next = { ...prev };
-        list.forEach((m) => {
-          if (next[m.email] === undefined) next[m.email] = m.group || "Chưa chia nhóm";
-        });
-        return next;
-      });
-    }
-
-    if (pRes.status === "fulfilled") {
-      const currentTime = Date.now();
-      const poolList: MailAccount[] = pRes.value || [];
-
-      const expiredIds = poolList
-        .filter((a) => {
-          const cooldownExpired =
-            a.status === "cooldown" && a.cooldown_until && currentTime >= a.cooldown_until;
-          const holdExpired =
-            a.status === "assigned" && a.assigned_until && currentTime >= a.assigned_until;
-          return Boolean(cooldownExpired || holdExpired);
-        })
-        .map((a) => a.id);
-
-      if (expiredIds.length > 0) {
+  const releaseExpiredMails = useCallback(
+    async (ids: string[], notify = false) => {
+      if (!ids.length || releasingRef.current) return;
+      releasingRef.current = true;
+      try {
         await Promise.allSettled(
-          expiredIds.map((id) =>
+          ids.map((id) =>
             sbFetch(`mail_pool?id=eq.${encodeURIComponent(id)}`, {
               method: "PATCH",
               body: JSON.stringify({
@@ -182,6 +151,67 @@ export default function Home() {
             })
           )
         );
+        setMailPool((prev) =>
+          prev.map((a) =>
+            ids.includes(a.id)
+              ? {
+                  ...a,
+                  status: "available",
+                  assigned_to: null,
+                  assigned_until: null,
+                  cooldown_until: null,
+                }
+              : a
+          )
+        );
+        if (notify) {
+          flash(`Đã trả ${ids.length} mail hết hạn về kho`, 3200);
+        }
+      } finally {
+        releasingRef.current = false;
+      }
+    },
+    [flash]
+  );
+
+  const loadAll = useCallback(
+    async (silent = false) => {
+      if (!SUPABASE_URL || !SUPABASE_KEY) {
+        setLoading(false);
+        return;
+      }
+      const [mRes, pRes, rRes, lRes] = await Promise.allSettled([
+        sbFetch("members?select=*"),
+        sbFetch("mail_pool?select=*"),
+        sbFetch("reports?select=*"),
+        sbFetch("vote_logs?select=*&order=voted_at.desc"),
+      ]);
+
+      if (mRes.status === "fulfilled") {
+        const list: Member[] = mRes.value || [];
+        setMembers(list);
+        setGroupDrafts((prev) => {
+          const next = { ...prev };
+          list.forEach((m) => {
+            if (next[m.email] === undefined) next[m.email] = m.group || "Chưa chia nhóm";
+          });
+          return next;
+        });
+      }
+
+      if (pRes.status === "fulfilled") {
+        const currentTime = Date.now();
+        const poolList: MailAccount[] = pRes.value || [];
+        const expiredIds = poolList
+          .filter((a) => {
+            const cooldownExpired =
+              a.status === "cooldown" && a.cooldown_until && currentTime >= a.cooldown_until;
+            const holdExpired =
+              a.status === "assigned" && a.assigned_until && currentTime >= a.assigned_until;
+            return Boolean(cooldownExpired || holdExpired);
+          })
+          .map((a) => a.id);
+
         setMailPool(
           poolList.map((a) =>
             expiredIds.includes(a.id)
@@ -195,26 +225,29 @@ export default function Home() {
               : a
           )
         );
-      } else {
-        setMailPool(poolList);
+
+        if (expiredIds.length > 0) {
+          await releaseExpiredMails(expiredIds, false);
+        }
       }
-    }
 
-    if (rRes.status === "fulfilled") setReports(rRes.value || []);
-    if (lRes.status === "fulfilled") {
-      const logs: VoteLog[] = lRes.value || [];
-      logs.sort((a, b) => new Date(b.voted_at).getTime() - new Date(a.voted_at).getTime());
-      setVoteLogs(logs);
-    }
+      if (rRes.status === "fulfilled") setReports(rRes.value || []);
+      if (lRes.status === "fulfilled") {
+        const logs: VoteLog[] = lRes.value || [];
+        logs.sort((a, b) => new Date(b.voted_at).getTime() - new Date(a.voted_at).getTime());
+        setVoteLogs(logs);
+      }
 
-    const failed = [mRes, pRes, rRes, lRes].find((r) => r.status === "rejected") as
-      | PromiseRejectedResult
-      | undefined;
-    if (failed && !silent) {
-      flash("Lỗi tải dữ liệu", 3500);
-    }
-    setLoading(false);
-  }, [flash]);
+      const failed = [mRes, pRes, rRes, lRes].find((r) => r.status === "rejected") as
+        | PromiseRejectedResult
+        | undefined;
+      if (failed && !silent) {
+        flash("Lỗi tải dữ liệu", 3500);
+      }
+      setLoading(false);
+    },
+    [flash, releaseExpiredMails]
+  );
 
   useEffect(() => {
     const savedEmail = localStorage.getItem("wc-current-email");
@@ -226,16 +259,35 @@ export default function Home() {
 
   useEffect(() => {
     const tick = window.setInterval(() => {
-      setNow(Date.now());
+      const currentTime = Date.now();
+      setNow(currentTime);
+      setMailPool((prev) => {
+        const expiredIds = prev
+          .filter((a) => {
+            const holdExpired =
+              a.status === "assigned" && a.assigned_until && currentTime >= a.assigned_until;
+            const cooldownExpired =
+              a.status === "cooldown" && a.cooldown_until && currentTime >= a.cooldown_until;
+            return Boolean(holdExpired || cooldownExpired);
+          })
+          .map((a) => a.id);
+
+        if (expiredIds.length > 0) {
+          void releaseExpiredMails(expiredIds, true);
+        }
+        return prev;
+      });
     }, 1000);
+
     const sync = window.setInterval(() => {
-      loadAll(true);
+      void loadAll(true);
     }, 15000);
+
     return () => {
       window.clearInterval(tick);
       window.clearInterval(sync);
     };
-  }, [loadAll]);
+  }, [loadAll, releaseExpiredMails]);
 
   const actorKey = (currentEmail || "admin").toLowerCase();
 
@@ -486,7 +538,7 @@ export default function Home() {
       )
     );
     await loadAll(true);
-    flash(`Đã nhận ${freeList.length} mail (giữ 70p)`);
+    flash(`Đã nhận ${freeList.length} mail (giữ 70:00)`);
   }
 
   async function recordVoteLog(mailEmail: string) {
@@ -730,7 +782,7 @@ export default function Home() {
             </div>
             <div className="wc-card wc-kpi">
               <strong>{myAssignedMails.length}</strong>
-              <span>Mail đang giữ (70p)</span>
+              <span>Mail đang giữ (70:00)</span>
             </div>
           </div>
 
@@ -761,24 +813,30 @@ export default function Home() {
               <div className="wc-empty">Chưa có mail</div>
             ) : (
               <div className="wc-stack">
-                {myAssignedMails.map((acc) => (
-                  <div key={acc.id} className="wc-mail-row">
-                    <div className="wc-mail-info">
-                      <div className="wc-mail-addr">{acc.email}</div>
-                      <div className="wc-mail-pass">
-                        {acc.password}
-                        {acc.assigned_until ? ` · Còn ${formatDuration(acc.assigned_until, now)}` : ""}
+                {myAssignedMails.map((acc) => {
+                  const isExpiringSoon =
+                    acc.assigned_until && acc.assigned_until - now <= 5 * 60 * 1000;
+                  return (
+                    <div key={acc.id} className="wc-mail-row">
+                      <div className="wc-mail-info">
+                        <div className="wc-mail-meta">
+                          <span className="wc-mail-addr">{acc.email}</span>
+                          <span className={isExpiringSoon ? "wc-timer warn" : "wc-timer"}>
+                            {formatCountdownMMSS(acc.assigned_until, now)}
+                          </span>
+                        </div>
+                        <div className="wc-mail-pass">{acc.password}</div>
+                      </div>
+                      <div className="wc-actions-inline">
+                        <button className="wc-btn wc-copy" onClick={() => copyText(acc.email, "Đã copy mail")}>Copy mail</button>
+                        <button className="wc-btn wc-copy" onClick={() => copyText(acc.password, "Đã copy pass")}>Copy pass</button>
+                        <button className="wc-btn wc-primary" onClick={() => handleVotedSingle(acc)}>Đã vote</button>
+                        <button className="wc-btn wc-ghost" onClick={() => handleSkipSingle(acc)}>Skip</button>
+                        <button className="wc-btn wc-danger" onClick={() => openReportForMail(acc.email)}>Báo cáo</button>
                       </div>
                     </div>
-                    <div className="wc-actions-inline">
-                      <button className="wc-btn wc-copy" onClick={() => copyText(acc.email, "Đã copy mail")}>Copy mail</button>
-                      <button className="wc-btn wc-copy" onClick={() => copyText(acc.password, "Đã copy pass")}>Copy pass</button>
-                      <button className="wc-btn wc-primary" onClick={() => handleVotedSingle(acc)}>Đã vote</button>
-                      <button className="wc-btn wc-ghost" onClick={() => handleSkipSingle(acc)}>Skip</button>
-                      <button className="wc-btn wc-danger" onClick={() => openReportForMail(acc.email)}>Báo cáo</button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -963,9 +1021,9 @@ export default function Home() {
                       <div className="wc-mail-addr">{acc.email}</div>
                       <div className="wc-sub">
                         {acc.status === "available" && "Sẵn sàng"}
-                        {holding && `${acc.assigned_to} · giữ ${formatDuration(acc.assigned_until, now)}`}
-                        {acc.status === "assigned" && !holding && "Hết hạn giữ (chờ reset)"}
-                        {cooling && `Chờ ${formatDuration(acc.cooldown_until, now)}`}
+                        {holding && `${acc.assigned_to} · giữ ${formatCountdownMMSS(acc.assigned_until, now)}`}
+                        {acc.status === "assigned" && !holding && "Hết hạn giữ (đang trả kho)"}
+                        {cooling && `Chờ ${formatCountdownMMSS(acc.cooldown_until, now)}`}
                         {acc.status === "reported" && "Lỗi"}
                       </div>
                     </div>
@@ -1121,8 +1179,24 @@ const styles = `
     border: 1px solid #dbeafe;
     flex-wrap: wrap;
   }
+  .wc-mail-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .wc-mail-addr { font-size: 13px; font-weight: 600; color: #0f172a; word-break: break-all; }
-  .wc-mail-pass { font-size: 12px; color: #475569; }
+  .wc-mail-pass { font-size: 12px; color: #475569; margin-top: 2px; }
+  .wc-timer {
+    font-size: 11px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #dbeafe;
+    color: #1e40af;
+    border: 1px solid #93c5fd;
+  }
+  .wc-timer.warn {
+    background: #fef08a;
+    color: #854d0e;
+    border-color: #facc15;
+  }
   .wc-member-card {
     display: flex;
     flex-direction: column;
